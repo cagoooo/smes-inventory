@@ -186,6 +186,7 @@
   "roc_year": 113,
   "ad_year": 2024,
   "serial_number": "ABC123456",
+  "label_on": "不確定",
   "is_old_device": false,
   "notes": "外觀良好",
   "confidence": 0.92
@@ -197,6 +198,7 @@
 - roc_year/ad_year 為整數（如 113 或 2024），未辨識填 null；民國+1911=西元
 - is_old_device 為布林 true 或 false
 - confidence 為 0.0~1.0 小數
+- label_on：照片是財產標籤時，標籤貼在哪個物件上：主機 / 螢幕 / 筆電 / 不確定。看標籤四周：DVI／VGA／HDMI「IN」接頭、面板邊框、螢幕支架→螢幕；散熱孔、USB、電源插座、光碟機→主機；看不出來就填不確定（標籤上寫「含螢幕」不代表貼在螢幕上）。不是標籤照片填 null
 
 辨識要點：財產編號格式 3020112-0001 / 000551 / 6011417-000036 / AP101 / R610-01
 常見混淆：1↔7、0↔O、B↔8、5↔S、2↔Z

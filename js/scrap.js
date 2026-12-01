@@ -480,6 +480,50 @@
 
   const isMonitorShot = (ai) => state.part === '螢幕' || (ai && ai.photo_type === '螢幕');
 
+  // ===== 報廢物件：一張照片＝一個實體物件 =====
+  // 很多財產是「主機含螢幕」一起登記成一個編號（規格寫著含螢幕、＋螢幕、顯示器），
+  // 但報廢時主機和螢幕是分開的兩樣東西：拍到螢幕就只報廢螢幕，拍到主機就只報廢主機。
+  function isBundle(x) {
+    const t = `${x.item_name || x.itemName || ''} ${x.model || ''} ${x.specification || x.spec || ''}`;
+    return /螢幕|顯示器/.test(t) && !/筆記型|筆電|平板|NOTEBOOK/i.test(t);
+  }
+  const PART_ORDER = ['主機', '筆電', '螢幕', '財產標籤'];
+  const partsOf = (v) => [...new Set(String(v || '').split('、').map((x) => x.trim()).filter(Boolean))]
+    .sort((a, b) => (PART_ORDER.indexOf(a) + 1 || 99) - (PART_ORDER.indexOf(b) + 1 || 99));
+  // 只報廢螢幕（主機沒有報廢）→ 財產清冊的狀態不改成「待報廢」
+  const monitorOnly = (i) => { const ps = partsOf(i.parts); return ps.length > 0 && ps.every((x) => x === '螢幕'); };
+  const bodyPartFor = (rec) => (/筆記型|筆電/.test(`${rec.item_name || rec.itemName || ''} ${rec.model || ''}`) ? '筆電' : '主機');
+  // 照片看起來是哪個物件：只用來決定哪個按鈕放前面，最後由老師按按鈕決定
+  function guessObject(shot) {
+    const ai = (shot && shot.ai) || {};
+    if (['主機', '螢幕', '筆電'].includes(ai.photo_type)) return ai.photo_type;
+    if (['主機', '螢幕', '筆電'].includes(ai.label_on)) return ai.label_on;
+    return '';
+  }
+  // 這次要寫進清單的「報廢物件」
+  function partFor(rec, chosen) {
+    if (chosen) return chosen;
+    const p = shotPart();
+    if (!isBundle(rec)) return p === '螢幕' ? p : bodyPartFor(rec);
+    return ['主機', '螢幕'].includes(p) ? p : (guessObject(state.shot) === '螢幕' ? '螢幕' : '主機');
+  }
+  // 一起登記的財產：讓老師按「報廢主機」或「報廢螢幕」
+  function objectButtonsHTML(rec, attr) {
+    const have = partsOf(listItemByPN(rec.property_number)?.parts);
+    const g = guessObject(state.shot);
+    const opts = ['主機', '螢幕'].filter((x) => !have.includes(x));
+    if (!opts.length) return '<small class="cand-parts">主機、螢幕都已在清單</small>';
+    return opts.map((x) => `<button type="button" class="btn ${!g || g === x ? 'btn-primary' : 'btn-ghost'} obj-btn" ${attr} data-part="${x}">${have.length ? '補記' : '＋ 報廢'}${x === '主機' ? '🖥️ 主機' : '🖵 螢幕'}</button>`).join('')
+      + (have.length ? `<small class="cand-parts">已在清單：${esc(have.join('、'))}</small>` : '');
+  }
+  function objectText(i) {
+    const ps = partsOf(i.parts);
+    if (!ps.length) return '';
+    if (isBundle(i) && monitorOnly(i)) return `${ps.join('＋')}（主機未報廢）`;
+    if (isBundle(i) && !ps.includes('螢幕')) return `${ps.join('＋')}（螢幕未報廢）`;
+    return ps.join('＋');
+  }
+
   // 照片讀到財產標籤編號時，查它在哪裡：inv＝清冊有、official＝清冊沒有但學校財產資料有、
   // unknown＝兩邊都查不到（可能已除帳或 AI 讀錯）、other＝別類財產的標籤
   function tagStatus(ai, cands) {
@@ -548,7 +592,9 @@
       title = `❓ 照片上的編號是 ${esc(pn)}：清冊和學校財產資料都查不到`;
       body = `<div class="tn-sub">可能這台已經除帳，或 AI 看錯了一個數字。請對照標籤上的號碼${near.length ? `；同型號的財產編號有：<b>${near.slice(0, 12).map(esc).join('、')}</b>${near.length > 12 ? ' 等' : ''}` : ''}。<br>確定號碼沒錯，可以照標籤加入，試算表會註記請總務處核對。</div>`;
     }
-    const btn = inList
+    const btn = isBundle(rec)
+      ? objectButtonsHTML(rec, 'data-tagadd="1"') + '<div class="tn-sub" style="flex-basis:100%">📺 這個編號是「主機含螢幕」一起登記的，這次報廢的是哪一樣？</div>'
+      : inList
       ? '<button type="button" class="btn btn-ghost" data-tagadd="1">已在清單・補記這張照片</button>'
       : `<button type="button" class="btn ${tag.kind === 'official' ? 'btn-primary' : 'btn-warn'}" data-tagadd="1">＋ 加入 ${esc(pn)}${tag.kind === 'official' ? '' : '（請總務處核對）'}</button>`;
     return `<div class="tag-notice ${tag.kind}">
@@ -723,7 +769,7 @@
 
   function syncSummary(items) {
     if (!state.inventory.length) return '';
-    const sent = items.filter((i) => !i.pending && recByPN(i.propertyNumber));
+    const sent = items.filter((i) => !i.pending && !monitorOnly(i) && recByPN(i.propertyNumber));
     if (!sent.length) return '';
     const marked = sent.filter((i) => recByPN(i.propertyNumber).status === SCRAP_STATUS).length;
     return `<br>📌 財產清冊已標「待報廢」<b>${marked}／${sent.length}</b>`;
@@ -757,8 +803,13 @@
         <div class="li-main">
           <div class="li-pn">${esc(i.propertyNumber)}${i.pending ? '<span class="li-wait">⏳ 待補送</span>' : ''}${i._pendingParts ? `<span class="li-wait">⏳ 補記${esc(i._pendingParts)}</span>` : ''}<span class="li-age">${i.acquiredDate ? esc(i.acquiredDate) : ''}${i.age ? ` · ${esc(i.age)} 年` : ''}</span></div>
           <div class="li-model">${esc(i.model || i.itemName)}</div>
-          <div class="li-meta">📍${esc(i.location || '-')}${i.parts ? ` · ${String(i.parts).split('、').map((p) => `<span class="li-part">${esc(p)}</span>`).join('')}` : ''}
-            ${/推定|手動/.test(i.method) ? `<span class="li-method warn">${esc(i.method)}</span>` : ''}</div>
+          <div class="li-meta">📍${esc(i.location || '-')}${i.parts ? ` · 報廢 ${partsOf(i.parts).map((p) => `<span class="li-part">${esc(p)}</span>`).join('')}` : ''}
+            ${isBundle(i) && monitorOnly(i) ? '<span class="li-obj">主機沒有報廢</span>' : isBundle(i) && i.parts && !partsOf(i.parts).includes('螢幕') ? '<span class="li-obj">螢幕沒有報廢</span>' : ''}
+            ${/推定|手動/.test(i.method) ? `<span class="li-method warn">${esc(i.method)}</span>` : ''}
+            ${isBundle(i) && !i.pending ? `<select class="li-parts" data-parts="${esc(i.id)}" aria-label="修改 ${esc(i.propertyNumber)} 報廢的物件">
+              ${['主機', '螢幕', '主機、螢幕'].map((v) => `<option value="${v}" ${partsOf(i.parts).join('、') === v ? 'selected' : ''}>改成：只報廢${v === '主機、螢幕' ? '主機＋螢幕' : v}</option>`).join('')}
+              ${['主機', '螢幕', '主機、螢幕'].includes(partsOf(i.parts).join('、')) ? '' : `<option value="" selected>${esc(i.parts || '未填')}（請選）</option>`}
+            </select>` : ''}</div>
         </div>
         <button type="button" class="li-del" data-del="${esc(i.id)}" aria-label="移除 ${esc(i.propertyNumber)}">✕</button>
       </div>`).join('');
@@ -793,7 +844,13 @@
   // 清單裡已送達試算表的項目，清冊狀態還不是「待報廢」的就補標（也負責補救先前失敗的）
   async function syncInventoryStatus() {
     if (!state.inventory.length || navigator.onLine === false) return;
-    const todo = state.items.map((i) => ({ i, rec: recByPN(i.propertyNumber) }))
+    // 只報廢螢幕的（主機沒有報廢）不改清冊狀態；之前因為這樣被標成待報廢的，還原回去
+    state.items.filter((i) => monitorOnly(i) && !state.items.some((o) => o.propertyNumber === i.propertyNumber && !monitorOnly(o)))
+      .forEach((i) => {
+        const rec = recByPN(i.propertyNumber);
+        if (rec && rec.status === SCRAP_STATUS && !syncing.has(rec.id)) revertInventoryStatus(i.propertyNumber, i.batch || currentBatch(), { monitorOnly: true });
+      });
+    const todo = state.items.filter((i) => !monitorOnly(i)).map((i) => ({ i, rec: recByPN(i.propertyNumber) }))
       .filter((x) => x.rec && x.rec.status !== SCRAP_STATUS && !syncing.has(x.rec.id));
     if (!todo.length) return;
     todo.forEach((x) => syncing.add(x.rec.id));
@@ -808,25 +865,31 @@
   }
 
   // 移出清單後還原狀態；若同一台還在別的報廢批次裡就不還原
-  async function revertInventoryStatus(pn, batch) {
+  async function revertInventoryStatus(pn, batch, opts = {}) {
     const rec = recByPN(pn);
     // 剛加入就按復原：等「標記待報廢」先跑完，才不會還原之後又被標回去
     for (let n = 0; rec && syncing.has(rec.id) && n < 80; n++) await new Promise((r) => setTimeout(r, 100));
     if (!rec || rec.status !== SCRAP_STATUS) return;
+    if (opts.monitorOnly) syncing.add(rec.id);
     try {
       const all = await gas('list', {});
-      if ((all.items || []).some((i) => i.propertyNumber === pn)) return;
+      // 同一台還在某個批次報廢主機（或整台）就不還原；只報廢螢幕的不算
+      if ((all.items || []).some((i) => i.propertyNumber === pn && !(opts.monitorOnly && monitorOnly(i)))) return;
       let prev = '使用中';
       try {
         const logs = await SMES_DB.listAuditByInventory(rec.id, 50);
         const hit = (logs || []).find((l) => l.field_changed === 'status' && l.new_value === SCRAP_STATUS);
+        // 只還原「報廢點收」標的待報廢；後台手動標的不動
+        if (opts.monitorOnly && hit && hit.source && hit.source !== 'scrap_list') return;
         if (hit && hit.old_value && hit.old_value !== SCRAP_STATUS) prev = hit.old_value;
-      } catch (e) { /* 查不到就用預設 */ }
-      await setInvStatus(rec, prev, `移出報廢批次「${batch}」`);
+      } catch (e) { if (opts.monitorOnly) return; /* 查不到就用預設 */ }
+      await setInvStatus(rec, prev, opts.monitorOnly ? `報廢批次「${batch}」只報廢螢幕，主機沒有報廢` : `移出報廢批次「${batch}」`);
       renderList(); rerenderCandidates();
     } catch (e) {
       console.warn('[scrap] 還原狀態失敗', pn, e);
-      toast(`⚠️ ${pn} 已移出清單，但財產清冊的狀態沒能還原，請到管理後台確認`);
+      if (!opts.monitorOnly) toast(`⚠️ ${pn} 已移出清單，但財產清冊的狀態沒能還原，請到管理後台確認`);
+    } finally {
+      if (opts.monitorOnly) syncing.delete(rec.id);
     }
   }
 
@@ -947,7 +1010,7 @@
     const payload = {
       batch,
       item: mapRec(rec),
-      part: shotPart(),
+      part: partFor(rec, opts.part),
       method,
       score,
       note: opts.note || '',
@@ -1015,6 +1078,7 @@
     const top = cands[0];
     if (!top || top.score < 100) return null;
     if (top.conflicts && top.conflicts.length) return null;
+    if (isBundle(top.rec)) return null;     // 主機含螢幕一起登記的：要老師選這次報廢主機還是螢幕
     if (cands.filter((c) => c.score >= 100).length !== 1) return null;
     if (listPNSet().has(top.rec.property_number)) return null;
     return top;
@@ -1244,6 +1308,7 @@
       ai.property_number && ['財產編號', ai.property_number],
       ai.serial_number && ['序號', ai.serial_number],
       ai.roc_year && ['年份', `民國 ${ai.roc_year}`],
+      ['主機', '螢幕', '筆電'].includes(ai.label_on) && ai.photo_type === '財產標籤' && ['標籤貼在', ai.label_on],
     ].filter(Boolean);
     const meta = state.shot && state.shot.meta;
     const modelChip = meta && meta.model
@@ -1298,6 +1363,8 @@
     const topConflict = top.score >= 100 && top.conflicts && top.conflicts.length;
     $('shotStatus').innerHTML = state.bulkStatus ? state.bulkStatus : topConflict
       ? '<span class="err">⚠️ 編號對到了，但其他資料跟清冊不一樣，請核對標籤後再按加入</span>'
+      : top.score >= 100 && isBundle(top.rec) && !listPNSet().has(top.rec.property_number)
+      ? '🎯 找到了！這個編號是「主機含螢幕」一起登記的，請按這次報廢的是<b>主機</b>還是<b>螢幕</b>'
       : top.score >= 100
       ? '🎯 找到了！財產編號完全相符'
       : groups.length
@@ -1336,7 +1403,7 @@
         ${c.conflicts && c.conflicts.length ? `<div class="cand-warn">⚠️ 編號相符，但這幾項跟照片讀到的不一樣：${c.conflicts.map((x) => esc(x)).join('、')}。<br>可能是 AI 把編號看錯了，請對照標籤上的編號再決定，所以沒有自動加入。</div>` : ''}
       </div>
       <div class="cand-act">
-        ${already
+        ${isBundle(r) ? objectButtonsHTML(r, `data-add="${esc(r.id)}" data-method="${esc(c.method)}" data-score="${esc(c.score)}"`) : already
           ? `<button type="button" class="btn btn-ghost" data-add="${esc(r.id)}" data-method="${esc(c.method)}" data-score="${esc(c.score)}">補記部件</button>
              <small class="cand-parts">${esc(listItem?.parts || '')}</small>`
           : `<button type="button" class="btn btn-primary" data-add="${esc(r.id)}" data-method="${esc(c.method)}" data-score="${esc(c.score)}">＋ 加入報廢清單</button>`}
@@ -1357,6 +1424,22 @@
       ? `<div class="search-count">找到 ${hits.length}${hits.length === 30 ? '+' : ''} 筆</div>`
         + hits.map((rec) => candHTML({ rec, score: '', method: state.shot ? '手動搜尋（有拍照）' : '手動搜尋', reasons: [] }, inList)).join('')
       : '<div class="cand-empty">沒有符合的財產</div>';
+  }
+
+  // 清單上修改「報廢物件」（例如標籤其實貼在螢幕上）
+  async function updateParts(id, parts, sel) {
+    const it = state.items.find((i) => i.id === id);
+    if (!it || !parts) return;
+    if (sel) sel.disabled = true;
+    try {
+      await gas('update', { id, parts });
+      it.parts = parts;
+      toast(`${it.propertyNumber} 報廢物件改成「${parts.replace('、', '＋')}」`);
+    } catch (e) {
+      toast('修改失敗：' + e.message);
+    }
+    renderList(); rerenderCandidates();
+    syncInventoryStatus();
   }
 
   // ================= 列印與匯出 =================
@@ -1390,12 +1473,12 @@
       <h1>桃園市龍潭區石門國民小學　電腦設備報廢清冊</h1>
       <div class="pa-meta"><span>報廢批次：${esc(currentBatch())}</span><span>填表日期：${rocToday()}</span></div>
       <table>
-        <thead><tr><th>序</th><th>財產編號</th><th>財產名稱</th><th>廠牌型號／規格</th><th>取得日期</th><th>已使用</th><th>原始單價</th><th>存放地點</th><th>保管人</th><th>點到部件</th><th>備註</th></tr></thead>
+        <thead><tr><th>序</th><th>財產編號</th><th>財產名稱</th><th>廠牌型號／規格</th><th>取得日期</th><th>已使用</th><th>原始單價</th><th>存放地點</th><th>保管人</th><th>報廢物件</th><th>備註</th></tr></thead>
         <tbody>${items.map((i, n) => `<tr>
           <td>${n + 1}</td><td class="pn">${esc(i.propertyNumber)}</td><td>${esc(i.itemName)}</td>
           <td>${esc(i.model)}${i.spec && i.spec !== i.model ? `<div class="spec">${esc(i.spec)}</div>` : ''}</td>
           <td>${esc(i.acquiredDate)}</td><td>${i.age ? esc(i.age) + ' 年' : ''}</td><td class="num">${esc(money(i.price))}</td>
-          <td>${esc(i.location)}</td><td>${esc(i.keeper)}</td><td>${esc(i.parts)}</td>
+          <td>${esc(i.location)}</td><td>${esc(i.keeper)}</td><td>${esc(objectText(i))}</td>
           <td>${esc([/推定|手動/.test(i.method) ? i.method : '', i.note].filter(Boolean).join('；'))}</td></tr>`).join('')}
         </tbody>
         <tfoot><tr><td colspan="6">合計 ${items.length} 筆</td><td class="num">${money(total)}</td><td colspan="4"></td></tr></tfoot>
@@ -1424,7 +1507,7 @@
       const rows = items.map((i, n) => ({
         '序': n + 1, '財產編號': i.propertyNumber, '財產名稱': i.itemName, '廠牌': i.brand, '型號': i.model,
         '規格（含螢幕）': i.spec, '取得日期': i.acquiredDate, '已使用(年)': i.age, '原始單價': Number(i.price) || i.price,
-        '存放地點': i.location, '保管人': i.keeper, '保管單位': i.unit, '點到部件': i.parts, '比對方式': i.method,
+        '存放地點': i.location, '保管人': i.keeper, '保管單位': i.unit, '報廢物件': objectText(i), '比對方式': i.method,
         '登錄者': i.by, '加入時間': i.addedAt, '備註': i.note,
       }));
       const ws = XLSX.utils.json_to_sheet(rows);
@@ -1473,7 +1556,7 @@
   }
 
   // 學校財產資料裡有、系統清冊沒有的電腦（例：MD710 的 000713、000720）
-  const OFFICIAL_URL = 'data/official-computers.json?v=7.7.0';
+  const OFFICIAL_URL = 'data/official-computers.json?v=7.8.0';
   async function loadOfficial() {
     if (state.official) return true;
     try {
@@ -1544,11 +1627,15 @@
     let searchTimer;
     $('manualSearch').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(renderSearch, 180); });
 
+    document.addEventListener('change', (e) => {
+      const sel = e.target.closest('[data-parts]');
+      if (sel && sel.value) updateParts(sel.dataset.parts, sel.value, sel);
+    });
     document.addEventListener('click', (e) => {
       const add = e.target.closest('[data-add]');
       if (add) {
         const rec = state.byId.get(add.dataset.add);
-        if (rec) addToList(rec, add.dataset.method, add.dataset.score === '' ? '' : Number(add.dataset.score), add);
+        if (rec) addToList(rec, add.dataset.method, add.dataset.score === '' ? '' : Number(add.dataset.score), add, { part: add.dataset.part || '' });
         return;
       }
       const next = e.target.closest('[data-next]');
@@ -1565,14 +1652,14 @@
         if (it) {
           const rec = { id: 'list:' + it.propertyNumber, property_number: it.propertyNumber, item_name: it.itemName || '', brand: it.brand || '',
             model: it.model || '', specification: it.spec || '', raw_data: {}, _loc: it.location || '' };
-          addToList(rec, '同批推定（螢幕補記到已加入的主機）', '', attach);
+          addToList(rec, '同批推定（螢幕補記到已加入的主機）', '', attach, { part: '螢幕' });
         }
         return;
       }
       const tagAdd = e.target.closest('[data-tagadd]');
       if (tagAdd) {
         const tag = state.lastTag;
-        if (tag && state.tagRec) addToList(state.tagRec, tagMethod(tag), tag.kind === 'official' ? 100 : '', tagAdd, { note: tagNote(tag) });
+        if (tag && state.tagRec) addToList(state.tagRec, tagMethod(tag), tag.kind === 'official' ? 100 : '', tagAdd, { note: tagNote(tag), part: tagAdd.dataset.part || '' });
         return;
       }
       const multi = e.target.closest('[data-multi]');
@@ -1622,6 +1709,6 @@
   }
 
   // 給測試用（不影響正式功能）
-  window.SMES_SCRAP = { labelSerial, tagStatus, ensureInventory, batchGroups, pnConflicts, syncInventoryStatus, revertInventoryStatus, removeItem, progressGroups, scoreRecord, findCandidates, modelTokens, pnMatch, prepareRecord, state, flushQueue, onQrDecoded, allItems, loadRecent, openSavedShot, pruneShots };
+  window.SMES_SCRAP = { isBundle, monitorOnly, objectText, partFor, labelSerial, tagStatus, ensureInventory, batchGroups, pnConflicts, syncInventoryStatus, revertInventoryStatus, removeItem, progressGroups, scoreRecord, findCandidates, modelTokens, pnMatch, prepareRecord, state, flushQueue, onQrDecoded, allItems, loadRecent, openSavedShot, pruneShots };
   init();
 })();
