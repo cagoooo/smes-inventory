@@ -22,6 +22,9 @@
     showAll: false,
     pending: [],        // 網路不穩時先存在手機、等待補送的項目（IndexedDB）
     recent: [],         // 最近拍的照片（IndexedDB，只在這支手機）
+    official: null,     // 學校財產資料裡有、系統清冊沒有的電腦（Map：財產序號 → 資料）
+    lastTag: null,      // 這張照片讀到的標籤編號在清冊找不到時的資訊
+    tagRec: null,
     flushing: false,
   };
 
@@ -333,13 +336,44 @@
     r._search = `${r.property_number} ${r.model} ${r.specification} ${r.location_text} ${r.classroom_code}`.toUpperCase();
   }
 
+  // 從 AI 讀到的財產編號抽出 6 碼「財產序號」。
+  // 新標籤：314010103-000713；桃園縣時期的舊標籤：3140101-03-3000505（舊序號 3000505 就是現在的 000505）。
+  // 回傳 { serial, cat, other, raw }；other=true 是別類財產（例：3140307 顯示設備），不在電腦清冊裡。
+  function labelSerial(aiPN) {
+    const raw = String(aiPN || '').trim();
+    const groups = raw.match(/\d+/g) || [];
+    if (!groups.length) return null;
+    const compact = groups.join('');
+    const last = groups[groups.length - 1];
+    let cat = '', serial = '';
+    if (groups.length >= 2 && last.length >= 4 && last.length <= 7) {
+      cat = groups.slice(0, -1).join('');
+      serial = last.length === 7 ? (last[0] === '3' ? last.slice(1) : '') : last.padStart(6, '0');
+    } else if (/^314\d{12,}$/.test(compact)) {
+      cat = compact.slice(0, 9); serial = compact.slice(9, 15);
+    } else if (groups.length === 1 && !/^[\d\s\-_.]+$/.test(raw)) {
+      return null;                                      // 夾著英文字母的（型號、序號）不是財產編號
+    } else if (groups.length === 1 && last.length >= 4 && last.length <= 6) {
+      serial = last.padStart(6, '0');
+    } else if (groups.length === 1 && last.length === 7 && last[0] === '3') {
+      serial = last.slice(1);
+    }
+    if (cat && !cat.startsWith('314')) return null;     // 不像財產標籤
+    const other = !!cat && !cat.startsWith('3140101');
+    if (!serial && !other) return null;
+    return { serial, cat, other, raw };
+  }
+
   function pnMatch(aiPN, rec) {
     const raw = String(aiPN || '');
     if (!raw || !rec._pn) return null;
     if (norm(raw) === rec._pn) return 'exact';
+    const tag = labelSerial(raw);
+    if (tag && tag.other) return null;                  // 相機、顯示器等別類財產的序號會跟電腦重複，不能拿來比
     const groups = raw.match(/\d+/g) || [];
     if (!/^\d+$/.test(rec._pn)) return null;
     const target = rec._pn.padStart(6, '0');
+    if (tag && tag.serial === target) return 'exact';
     // 標籤常寫成「3140101-03-000812」，最後一段才是財產序號
     const last = groups[groups.length - 1] || '';
     if (last.length >= 3 && last.length <= 6 && last.padStart(6, '0') === target) return 'exact';
@@ -361,10 +395,10 @@
   // AI 看不清楚時可能猜一個號碼，而清冊的號碼很密集，猜錯也常常剛好是另一台真的電腦；
   // 兜不起來就不自動加入，交給老師核對。（同一批採購的隔壁號碼型號年份都一樣，這裡擋不住。）
   function shareChunk(a, b, n) {
-    // 一樣的那一段要含數字才算（不然光是「ACER」「ASUS」四個字母相同，會把不同型號當成一樣）
+    // 一樣的那一段要含兩個以上數字才算（不然「ACER」四個字母、或「VERITON M275」的「ONM2」會把不同型號當成一樣）
     for (let i = 0; i + n <= a.length; i++) {
       const chunk = a.slice(i, i + n);
-      if (/\d/.test(chunk) && b.includes(chunk)) return true;
+      if (/\d.*\d/.test(chunk) && b.includes(chunk)) return true;
     }
     return false;
   }
@@ -436,7 +470,92 @@
       .sort((a, b) => b.score - a.score
         || (inList.has(a.rec.property_number) - inList.has(b.rec.property_number))
         || String(a.rec.property_number).localeCompare(String(b.rec.property_number)));
+    const tag = tagStatus(ai, list);
+    state.lastTag = tag;
+    // 標籤上明明寫著編號、清冊卻沒有這台：型號相近的「別台」不是眼前這台，不列出來，免得加錯台
+    // （學校財產資料有一模一樣的編號時，「只差一個字」的清冊候選也不列）
+    if (tag && tag.kind !== 'inv') return list.filter((c) => c.method === '序號' || (c.method === '財產編號相近' && tag.kind !== 'official')).slice(0, 60);
     return list.slice(0, 60);
+  }
+
+  const isMonitorShot = (ai) => state.part === '螢幕' || (ai && ai.photo_type === '螢幕');
+
+  // 照片讀到財產標籤編號時，查它在哪裡：inv＝清冊有、official＝清冊沒有但學校財產資料有、
+  // unknown＝兩邊都查不到（可能已除帳或 AI 讀錯）、other＝別類財產的標籤
+  function tagStatus(ai, cands) {
+    if (!ai || (state.shot && state.shot.source === 'qr' && state.shot.weak)) return null;
+    const tag = labelSerial(ai.property_number);
+    if (!tag) return null;
+    if (tag.other) return { ...tag, kind: 'other' };
+    if ((cands || []).some((c) => c.method === '財產編號')) return { ...tag, kind: 'inv' };
+    const off = state.official && state.official.get(tag.serial);
+    return { ...tag, kind: off ? 'official' : 'unknown', off: off || null };
+  }
+
+  // 清冊外的財產做成跟清冊一樣的格式，才能用同一套「加入報廢清單」
+  function tagRec(tag, ai) {
+    const o = tag.off;
+    const pn = tag.kind === 'other' ? tag.raw : tag.serial;
+    const y = o ? parseInt(o.date, 10) : (Number(ai.roc_year) || null);
+    const aiModel = [ai.brand, ai.model].filter(Boolean).join(' ');
+    return {
+      id: 'tag:' + pn, property_number: pn,
+      item_name: o ? o.name : (tag.kind === 'other' ? '' : (ai.photo_type === '筆電' ? '筆記型電腦' : '個人電腦')),
+      brand: o ? '' : (ai.brand || ''), model: o ? o.spec : aiModel, specification: o ? o.spec : '',
+      acquired_year: y || null, unit_price: o ? o.price : '',
+      raw_data: o ? { 購置日期民國: o.date, 原始單價: o.price, 保管單位: o.unit } : {},
+      _loc: o ? o.loc : '', status: '', _outside: tag.kind,
+    };
+  }
+
+  function tagMethod(tag) {
+    if (tag.kind === 'official') return '財產編號（系統清冊沒有，依學校財產資料）';
+    if (tag.kind === 'other') return '標籤編號（非電腦類財產，請總務處核對）';
+    return '標籤編號（查無財產資料，請總務處核對）';
+  }
+  function tagNote(tag) {
+    if (tag.kind === 'official') return '系統清冊沒有這台，資料取自學校財產資料（0524 財產資料）';
+    if (tag.kind === 'other') return `標籤是別類財產（分類 ${tag.cat.slice(0, 7)}），不在電腦清冊`;
+    return '系統清冊與學校財產資料都查不到這個編號（可能已除帳），請總務處核對';
+  }
+
+  // 同型號的財產編號（清冊＋學校財產資料），讓老師對照標籤是不是其中一個
+  function sameModelNumbers(ai) {
+    const tokens = String(ai.model || '').toUpperCase().split(/[^0-9A-Z]+/).filter((t) => t.length >= 4 && /\d/.test(t));
+    if (!tokens.length) return [];
+    const hit = (text) => tokens.some((t) => text.includes(t));
+    const out = state.inventory.filter((r) => hit(r._text)).map((r) => r.property_number);
+    if (state.official) state.official.forEach((o) => { if (hit(norm(o.spec))) out.push(o.pn); });
+    return [...new Set(out)].sort();
+  }
+
+  function tagNoticeHTML(tag, ai) {
+    const rec = tagRec(tag, ai);
+    state.tagRec = rec;
+    const pn = rec.property_number;
+    const inList = listPNSet().has(pn);
+    const o = tag.off;
+    let title, body;
+    if (tag.kind === 'official') {
+      title = `📄 照片上的編號是 ${esc(pn)}：系統清冊沒有，但學校財產資料有這台`;
+      body = `<div class="tn-info"><b>${esc(o.spec || o.name)}</b><br>取得 ${esc(o.date)}・${esc(o.loc || '-')}${o.unit ? `・${esc(o.unit)}` : ''}${o.price ? `・${money(o.price)}` : ''}</div>
+        <div class="tn-sub">會用學校財產資料加入，試算表會註記「系統清冊沒有」，清冊狀態不會變動。</div>`;
+    } else if (tag.kind === 'other') {
+      title = `🏷️ 這是別類財產的標籤（${esc(tag.raw)}）`;
+      body = `<div class="tn-sub">分類 ${esc(tag.cat.slice(0, 7))} 不是個人電腦，電腦清冊不會有它。要一起報廢的話，可以照標籤編號加入，試算表會註記請總務處核對。</div>`;
+    } else {
+      const near = sameModelNumbers(ai).filter((x) => x !== pn);
+      title = `❓ 照片上的編號是 ${esc(pn)}：清冊和學校財產資料都查不到`;
+      body = `<div class="tn-sub">可能這台已經除帳，或 AI 看錯了一個數字。請對照標籤上的號碼${near.length ? `；同型號的財產編號有：<b>${near.slice(0, 12).map(esc).join('、')}</b>${near.length > 12 ? ' 等' : ''}` : ''}。<br>確定號碼沒錯，可以照標籤加入，試算表會註記請總務處核對。</div>`;
+    }
+    const btn = inList
+      ? '<button type="button" class="btn btn-ghost" data-tagadd="1">已在清單・補記這張照片</button>'
+      : `<button type="button" class="btn ${tag.kind === 'official' ? 'btn-primary' : 'btn-warn'}" data-tagadd="1">＋ 加入 ${esc(pn)}${tag.kind === 'official' ? '' : '（請總務處核對）'}</button>`;
+    return `<div class="tag-notice ${tag.kind}">
+      <div class="tn-title">${title}</div>${body}
+      <div class="tn-keep">不會用同一批的其他台代替，才不會加錯台。</div>
+      <div class="gn-btns">${btn}</div>
+    </div>`;
   }
 
   // 整批採購的同款電腦長得一模一樣、通常也沒有各自的財產標籤，報廢時挑哪一台都可以。
@@ -446,15 +565,20 @@
     if (!ai || !state.inventory) return [];
     const top = cands && cands[0];
     if (top && (top.score >= 100 || top.method === '財產編號相近')) return [];
+    // 標籤上讀得到編號，就照那個編號處理，不拿同一批的別台代替（之前 000713 被換成 000706 加入）
+    if (labelSerial(ai.property_number) && !(state.shot && state.shot.source === 'qr' && state.shot.weak)) return [];
+    const monitor = isMonitorShot(ai);
     const aiBrands = brandsIn(ai.brand);
     const aiTokens = modelTokens(String(ai.model || '')).filter((t) => t.length >= 4);
     if (!aiBrands.size && !aiTokens.length) return [];
+    // 螢幕要看型號：清冊的規格欄寫著「含 xx 螢幕」才算同一組；只靠廠牌年份會配到筆電或不含螢幕的主機
+    if (monitor && !aiTokens.length) return [];
     let pool = state.inventory;
     if (aiBrands.size) pool = pool.filter((r) => [...aiBrands].some((b) => r._brands.has(b)));
     if (aiTokens.length) {
       const byModel = pool.filter((r) => aiTokens.some((t) => shareChunk(t, r._text, 4)));
       if (byModel.length) pool = byModel;       // 型號對得到就只留那一批
-      else if (!aiBrands.size) return [];        // 型號對不到、也沒讀到廠牌 → 不猜
+      else return [];   // 讀到型號卻對不到（例：Aspire M1641），不要只靠廠牌年份硬猜別款
     }
     const y = Number(ai.roc_year);
     if (y) {
@@ -483,16 +607,24 @@
     if (!groups.length) return '';
     const loc = $('locationSelect').value;
     const read = [ai.brand, ai.model, ai.roc_year && `民國 ${ai.roc_year} 年`].filter(Boolean).join('、');
+    const monitor = isMonitorShot(ai);
     const rows = groups.map((g) => {
       const r = g.sample;
       const done = g.recs.length - g.remain.length;
+      // 螢幕跟主機是同一個財產：清單裡這批已有主機還沒拍到螢幕，就補記到那一台，不要多佔一台
+      const sameSet = (it) => g.recs.some((x) => x.property_number === it.propertyNumber) || norm(`${it.model} ${it.spec}`).includes(norm(r.model));
+      const host = monitor ? [...allItems()].reverse().find((it) => it.propertyNumber && !/螢幕/.test(it.parts || '') && sameSet(it)) : null;
+      const attach = host
+        ? `<button type="button" class="btn btn-warn" data-attach="${esc(host.propertyNumber)}">📎 補記到已加入的 ${esc(host.propertyNumber)}（還沒有螢幕照片）</button>` : '';
       return `<div class="gn-row">
         <div class="gn-row-title">${esc(r.model || r.item_name || '')}${r.acquired_year ? `・民國 ${r.acquired_year} 年` : ''}</div>
         <div class="gn-row-meta">清冊共 <b>${g.recs.length}</b> 台${g.locs.length ? `・📍 ${esc(g.locs.slice(0, 3).join('、'))}${g.locs.length > 3 ? ' 等' : ''}` : ''}${done ? `・已加入或已列報廢 ${done} 台` : ''}</div>
-        ${g.remain.length
-          ? `<div class="gn-btns">
-              <button type="button" class="btn btn-warn" data-next="${esc(g.remain[0].id)}" data-gkey="${esc(g.key)}">＋ 加入一台（${esc(g.remain[0].property_number)}）</button>
-              ${g.remain.length > 1 ? `<button type="button" class="btn btn-ghost gn-multi" data-multi="${esc(g.key)}">一次加入多台…</button>` : ''}
+        ${host ? '<div class="gn-row-meta">📺 螢幕跟主機算同一個財產，建議補記到清單裡還沒有螢幕照片的主機。</div>'
+          : monitor ? '<div class="gn-row-meta">📺 螢幕跟主機算同一個財產。建議先拍這組<b>主機的財產標籤</b>，再到上方「最近拍的照片」點這張螢幕，就能補記到那台主機（不用再請 AI 讀）。</div>' : ''}
+        ${g.remain.length || host
+          ? `<div class="gn-btns">${attach}
+              ${g.remain.length ? `<button type="button" class="btn ${host || monitor ? 'btn-ghost gn-multi' : 'btn-warn'}" data-next="${esc(g.remain[0].id)}" data-gkey="${esc(g.key)}">＋ ${host ? '另外' : ''}加入一台（${esc(g.remain[0].property_number)}）</button>` : ''}
+              ${g.remain.length > 1 && !monitor ? `<button type="button" class="btn btn-ghost gn-multi" data-multi="${esc(g.key)}">一次加入多台…</button>` : ''}
             </div>`
           : '<div class="gn-done">✓ 這批已經全部加入清單</div>'}
       </div>`;
@@ -818,6 +950,7 @@
       part: shotPart(),
       method,
       score,
+      note: opts.note || '',
       aiSummary: s?.source === 'qr'
         ? `條碼：${ai?.property_number || ''}`
         : ai ? [ai.photo_type, ai.brand, ai.model, ai.property_number && `編號 ${ai.property_number}`, ai.serial_number && `S/N ${ai.serial_number}`].filter(Boolean).join(' ') : '',
@@ -960,6 +1093,17 @@
   // 辨識（或掃碼）完成後：列出候選 → 寫辨識紀錄 → 100% 相符就自動加入
   async function processShot(shot, opts = {}) {
     renderAiChips(shot.ai);
+    // 清冊還沒載好就比對，會變成「找不到」（11/30 的 000855 就是這樣漏掉）→ 先等清冊載好
+    if (!invOk || !state.official) {
+      $('shotStatus').innerHTML = '<span class="spin"></span> 財產清冊還在載入，載好就自動比對…';
+      const ok = await ensureInventory();
+      if (state.shot !== shot) return { auto: false, cands: [] };
+      if (!ok) {
+        $('shotStatus').innerHTML = '<span class="err">⚠️ 財產清冊載不下來，這張照片先存在手機</span>';
+        $('candList').innerHTML = '<div class="cand-empty">網路好了以後重新整理頁面，再到上方「最近拍的照片」點這張，就能重新比對（不用再請 AI 讀）。</div>';
+        return { auto: false, cands: [] };
+      }
+    }
     const cands = findCandidates(shot.ai);
     state.lastCandidates = cands;
     renderShotCandidates();
@@ -1118,12 +1262,23 @@
     const cands = state.lastCandidates;
     const shot = state.shot;
     if (!shot || !shot.ai) return;
+    // 清冊還沒載好時不畫任何候選（不然會顯示「清冊沒有」，按下去就加錯）；processShot 會等它載好再比對
+    if (!invOk || !state.official) return;
     const inList = listPNSet();
     const top = cands[0];
     const groups = batchGroups(shot.ai, cands);
     state.lastGroups = groups;
     if (state.bulkShot !== shot) state.bulkStatus = '';
-    $('groupNotice').innerHTML = groupNoticeHTML(groups, shot.ai);
+    const tag = state.lastTag;
+    const tagHTML = tag && tag.kind !== 'inv' ? tagNoticeHTML(tag, shot.ai) : '';
+    $('groupNotice').innerHTML = tagHTML + groupNoticeHTML(groups, shot.ai);
+    if (tagHTML && !top) {
+      $('shotStatus').innerHTML = state.bulkStatus || (tag.kind === 'official'
+        ? '📄 系統清冊沒有這台，但學校財產資料查得到'
+        : '❓ 這個編號清冊裡沒有，請核對後再決定');
+      $('candList').innerHTML = '';
+      return;
+    }
     if (!top) {
       if (groups.length) {
         $('shotStatus').innerHTML = state.bulkStatus || '🧮 這是整批採購的同款電腦，挑一台加入就好';
@@ -1133,6 +1288,11 @@
       $('shotStatus').innerHTML = '🤔 清冊裡找不到相近的設備';
       const onlyBrand = shot.ai.brand && !shot.ai.model && !shot.ai.property_number;
       $('candList').innerHTML = `<div class="cand-empty">${onlyBrand ? `只讀到廠牌「${esc(shot.ai.brand)}」，清冊裡沒有這個廠牌的電腦。<br>` : ''}試試改拍<b>財產標籤</b>或<b>機身銘牌（型號貼紙）</b>，或用下方搜尋手動找。</div>`;
+      return;
+    }
+    if (groups.length && isMonitorShot(shot.ai) && top.score < 100) {
+      $('shotStatus').innerHTML = state.bulkStatus || '📺 這是螢幕，跟主機算同一個財產';
+      $('candList').innerHTML = '<div class="cand-empty">螢幕不用一台一台挑，請用上面的按鈕。</div>';
       return;
     }
     const topConflict = top.score >= 100 && top.conflicts && top.conflicts.length;
@@ -1149,7 +1309,7 @@
   }
 
   function rerenderCandidates() {
-    if (state.shot?.ai) { state.lastCandidates = findCandidates(state.shot.ai); renderShotCandidates(); }
+    if (state.shot?.ai && invOk && state.official) { state.lastCandidates = findCandidates(state.shot.ai); renderShotCandidates(); }
     renderSearch();
   }
 
@@ -1304,10 +1464,47 @@
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-Hant'))
         .map(([l, n]) => `<option value="${esc(l)}" ${l === saved ? 'selected' : ''}>${esc(l)}（${n} 台）</option>`).join('');
       setStatus('inv');
+      return true;
     } catch (e) {
       $('setupStatus').innerHTML = `<span class="err">⚠️ 財產清冊載入失敗：${esc(e.message)}</span>`;
       if (/401|JWT|expired/i.test(e.message)) SMES_AUTH.handleSessionExpired('登入已過期');
+      return false;
     }
+  }
+
+  // 學校財產資料裡有、系統清冊沒有的電腦（例：MD710 的 000713、000720）
+  const OFFICIAL_URL = 'data/official-computers.json?v=7.7.0';
+  async function loadOfficial() {
+    if (state.official) return true;
+    try {
+      const res = await fetch(OFFICIAL_URL);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const d = await res.json();
+      state.official = new Map((d.items || []).map((x) => [x.pn, x]));
+      return true;
+    } catch (e) {
+      console.warn('[scrap] 學校財產資料載入失敗', e);
+      state.official = new Map();   // 載不到不擋比對，只是少了清冊外的查詢
+      return false;
+    }
+  }
+
+  // 清冊載入失敗會自動再試（最多 3 次）；拍照比對前一定先等它
+  let invPromise = null;
+  function ensureInventory() {
+    if (invOk && state.official) return Promise.resolve(true);
+    if (!invPromise) {
+      invPromise = (async () => {
+        const offP = loadOfficial();
+        for (let n = 0; n < 3 && !invOk; n++) {
+          if (n) await new Promise((r) => setTimeout(r, 2000 * n));
+          await loadInventory();
+        }
+        await offP;
+        return invOk;
+      })().finally(() => { invPromise = null; });
+    }
+    return invPromise;
   }
 
   async function clearRecent() {
@@ -1362,6 +1559,22 @@
         if (rec) addToList(rec, g ? batchMethod(g) : '同批推定', '', next);
         return;
       }
+      const attach = e.target.closest('[data-attach]');
+      if (attach) {
+        const it = listItemByPN(attach.dataset.attach);
+        if (it) {
+          const rec = { id: 'list:' + it.propertyNumber, property_number: it.propertyNumber, item_name: it.itemName || '', brand: it.brand || '',
+            model: it.model || '', specification: it.spec || '', raw_data: {}, _loc: it.location || '' };
+          addToList(rec, '同批推定（螢幕補記到已加入的主機）', '', attach);
+        }
+        return;
+      }
+      const tagAdd = e.target.closest('[data-tagadd]');
+      if (tagAdd) {
+        const tag = state.lastTag;
+        if (tag && state.tagRec) addToList(state.tagRec, tagMethod(tag), tag.kind === 'official' ? 100 : '', tagAdd, { note: tagNote(tag) });
+        return;
+      }
       const multi = e.target.closest('[data-multi]');
       if (multi) { addManyFromGroup(multi.dataset.multi); return; }
       if (e.target.closest('[data-more]')) { state.showAll = true; renderShotCandidates(); return; }
@@ -1403,12 +1616,12 @@
     $('batchInput').value = localStorage.getItem(LS_BATCH) || `${SCHOOL_YEAR}學年度 電腦設備報廢`;
     bind();
     setStatus();
-    loadInventory().then(() => { renderSearch(); renderList(); syncInventoryStatus(); });
+    ensureInventory().then(() => { renderSearch(); renderList(); syncInventoryStatus(); });
     reloadPending().then(() => { renderList(); loadList(); });
     loadRecent();
   }
 
   // 給測試用（不影響正式功能）
-  window.SMES_SCRAP = { batchGroups, pnConflicts, syncInventoryStatus, revertInventoryStatus, removeItem, progressGroups, scoreRecord, findCandidates, modelTokens, pnMatch, prepareRecord, state, flushQueue, onQrDecoded, allItems, loadRecent, openSavedShot, pruneShots };
+  window.SMES_SCRAP = { labelSerial, tagStatus, ensureInventory, batchGroups, pnConflicts, syncInventoryStatus, revertInventoryStatus, removeItem, progressGroups, scoreRecord, findCandidates, modelTokens, pnMatch, prepareRecord, state, flushQueue, onQrDecoded, allItems, loadRecent, openSavedShot, pruneShots };
   init();
 })();
