@@ -145,6 +145,7 @@
       state.recent = [];
     }
     renderRecent();
+    renderPhotoBar();
     // 請瀏覽器盡量不要在空間吃緊時自動清掉這些照片（不支援就算了）
     try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* 忽略 */ }
   }
@@ -775,8 +776,89 @@
     return `<br>📌 財產清冊已標「待報廢」<b>${marked}／${sent.length}</b>`;
   }
 
+  // ===== 手機照片補到清單 =====
+  // 依辨識紀錄補列的物件，備註會有「【待補照片 11/30 13:24:40】」（辨識紀錄的時間）。
+  // 照片還在當天拍照那支手機裡（最近拍的照片），用拍照時間＋AI 讀到的序號／編號對回那一列，一鍵補上。
+  const PHOTO_TAG = /【待補照片 (\d{1,2})\/(\d{1,2}) (\d{1,2}):(\d{2}):(\d{2})】/;
+  function photoTagTime(note) {
+    const m = String(note || '').match(PHOTO_TAG);
+    if (!m) return 0;
+    return new Date(new Date().getFullYear(), +m[1] - 1, +m[2], +m[3], +m[4], +m[5]).getTime();
+  }
+  function photoMatches() {
+    const items = state.items.filter((i) => photoTagTime(i.note));
+    const pairs = [];
+    items.forEach((it) => {
+      const t = photoTagTime(it.note);
+      const sum = norm(it.aiSummary);
+      (state.recent || []).forEach((r) => {
+        if (!r.thumb) return;
+        const d = t - r.id;            // 辨識紀錄是拍完、AI 讀完才寫的，所以在拍照時間之後
+        if (d < -5000 || d > 180000) return;
+        const ai = r.ai || {};
+        let sc = 1 - Math.abs(d) / 180000;   // 時間越近越好（0～1）
+        if (ai.serial_number && norm(ai.serial_number).length >= 5 && sum.includes(norm(ai.serial_number))) sc += 3;
+        if (ai.property_number && sum.includes(norm(ai.property_number))) sc += 3;
+        if (ai.model && norm(ai.model).length >= 3 && sum.includes(norm(ai.model))) sc += 1;
+        pairs.push({ it, shot: r, sc });
+      });
+    });
+    pairs.sort((a, b) => b.sc - a.sc);
+    const usedIt = new Set(), usedShot = new Set(), out = [];
+    pairs.forEach((p) => {
+      if (usedIt.has(p.it.id) || usedShot.has(p.shot.id)) return;
+      usedIt.add(p.it.id); usedShot.add(p.shot.id); out.push(p);
+    });
+    return out;
+  }
+  function renderPhotoBar() {
+    const bar = $('photoBar');
+    if (!bar) return;
+    const tagged = state.items.filter((i) => photoTagTime(i.note)).length;
+    if (!tagged) { bar.hidden = true; bar.innerHTML = ''; return; }
+    const m = photoMatches();
+    bar.hidden = false;
+    bar.innerHTML = m.length
+      ? `<span>📤 這支手機裡有 <b>${m.length}</b> 張照片可以補到清單${tagged > m.length ? `（另有 ${tagged - m.length} 筆在這支手機找不到照片）` : ''}</span>
+         <button type="button" class="btn btn-primary" id="btnPhotoUp">${state.photoUploading ? '補照片中…' : '一鍵補上照片'}</button>`
+      : `<span>📷 清單有 <b>${tagged}</b> 筆還缺照片，這支手機裡找不到。照片存在當天拍照的手機，請用那支手機打開這一頁（拍照後 7 天內）。</span>`;
+    const b = $('btnPhotoUp');
+    if (b) { b.disabled = !!state.photoUploading; b.onclick = () => uploadPhotoMatches(b); }
+  }
+  async function uploadPhotoMatches(btn) {
+    const list = photoMatches();
+    if (!list.length || state.photoUploading) return;
+    state.photoUploading = true;
+    let ok = 0;
+    try {
+      for (const [k, { it, shot }] of list.entries()) {
+        if (btn) btn.textContent = `補照片中 ${k + 1}/${list.length}…`;
+        try {
+          await gas('add', {
+            batch: it.batch || currentBatch(), item: { ...it }, part: partsOf(it.parts)[0] || '', method: it.method,
+            score: it.score, aiSummary: it.aiSummary, photo: shot.thumb,
+          }, ADD_TIMEOUT_MS);
+          const note = String(it.note).replace(PHOTO_TAG, '').replace(/；\s*$/, '');
+          await gas('update', { id: it.id, note });
+          it.note = note;
+          shot.added = [...new Set([...(shot.added || []), it.propertyNumber])];
+          sTx('readwrite', (st) => st.put(shot)).catch(() => {});
+          ok++;
+        } catch (e) {
+          toast(`補照片停在 ${it.propertyNumber}：${e.message}（再按一次會接著補）`);
+          break;
+        }
+      }
+    } finally {
+      state.photoUploading = false;
+    }
+    if (ok) toast(`📤 已補上 ${ok} 張照片`);
+    loadList();
+  }
+
   function renderList() {
     renderRecent();
+    renderPhotoBar();
     const items = allItems().sort((a, b) => (b.pending === true) - (a.pending === true) || String(b.addedAt).localeCompare(String(a.addedAt)));
     const nPend = state.pending.length;
     $('pendingBar').innerHTML = nPend
@@ -1556,7 +1638,7 @@
   }
 
   // 學校財產資料裡有、系統清冊沒有的電腦（例：MD710 的 000713、000720）
-  const OFFICIAL_URL = 'data/official-computers.json?v=7.8.0';
+  const OFFICIAL_URL = 'data/official-computers.json?v=7.8.1';
   async function loadOfficial() {
     if (state.official) return true;
     try {
@@ -1709,6 +1791,6 @@
   }
 
   // 給測試用（不影響正式功能）
-  window.SMES_SCRAP = { isBundle, monitorOnly, objectText, partFor, labelSerial, tagStatus, ensureInventory, batchGroups, pnConflicts, syncInventoryStatus, revertInventoryStatus, removeItem, progressGroups, scoreRecord, findCandidates, modelTokens, pnMatch, prepareRecord, state, flushQueue, onQrDecoded, allItems, loadRecent, openSavedShot, pruneShots };
+  window.SMES_SCRAP = { photoMatches, isBundle, monitorOnly, objectText, partFor, labelSerial, tagStatus, ensureInventory, batchGroups, pnConflicts, syncInventoryStatus, revertInventoryStatus, removeItem, progressGroups, scoreRecord, findCandidates, modelTokens, pnMatch, prepareRecord, state, flushQueue, onQrDecoded, allItems, loadRecent, openSavedShot, pruneShots };
   init();
 })();

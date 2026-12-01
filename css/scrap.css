@@ -94,6 +94,7 @@
   background: #fffbeb; border: 1.5px dashed #f59e0b; color: #78350f; font-size: 14px;
 }
 .pending-bar[hidden] { display: none; }
+.photo-bar { background: #eff6ff; border-color: #93c5fd; color: #1e3a8a; }
 .pending-bar .btn { min-height: 38px; font-weight: 800; }
 .li-row.pending { background: #fffbeb; border-radius: 10px; padding-left: 8px; padding-right: 8px; }
 .li-wait {
