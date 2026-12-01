@@ -1665,7 +1665,7 @@
   }
 
   // 學校財產資料裡有、系統清冊沒有的電腦（例：MD710 的 000713、000720）
-  const OFFICIAL_URL = 'data/official-computers.json?v=7.8.2';
+  const OFFICIAL_URL = 'data/official-computers.json?v=7.8.3';
   async function loadOfficial() {
     if (state.official) return true;
     try {

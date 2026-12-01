@@ -30,6 +30,7 @@ function doGet() {
   // 一次性維護（做過就不再做）：照片欄每個網址都變成可點的連結、照片資料夾開成知道連結就能檢視
   try { var n = relinkPhotos_(); if (n) out.relinked = n; } catch (e) { out.relinkError = String(e.message || e); }
   try { var sh = sharePhotoFolder_(); if (sh) out.share = sh; } catch (e) { out.shareError = String(e.message || e); }
+  try { var rv = setupReviewTools_(); if (rv) out.review = rv; } catch (e) { out.reviewError = String(e.message || e); }
   return json_(out);
 }
 
@@ -234,6 +235,80 @@ function relinkPhotos_() {
   }
 }
 
+// ================= 給總務處排序篩選用的欄位（報廢清單 W 欄以後；網頁只讀 A～V，不受影響） =================
+var REVIEW_HEADERS = ['報廢分類', '財產資料', '待總務處確認', '取得年(民國)', '照片張數', '總務處確認結果'];
+var REVIEW_COL = LIST_HEADERS.length + 1;   // W 欄
+var REVIEW_CHOICES = ['可報廢', '改報廢主機', '改報廢螢幕', '已除帳（不列入）', '非學校財產（不列入）', '其他（請寫備註）'];
+
+// 每一列的分類公式：老師或總務處改了「點到部件／備註」，分類會自動跟著變
+function reviewFormulas_(r) {
+  var O = '$O' + r, D = '$D' + r, P = '$P' + r, V = '$V' + r, I = '$I' + r, S = '$S' + r;
+  return [
+    '=IF(' + O + '="","",IF(REGEXMATCH(' + O + ',"主機"),IF(REGEXMATCH(' + O + ',"螢幕"),"主機＋螢幕","主機"),IF(REGEXMATCH(' + O + ',"筆電"),"筆電",IF(REGEXMATCH(' + O + ',"螢幕"),"螢幕",' + O + '))))',
+    '=IF(' + D + '="","",IF(LEFT(' + D + ',3)="無標籤","無財產標籤",IF(REGEXMATCH(' + P + '&' + V + ',"查無|查不到"),"查無財產資料",IF(REGEXMATCH(' + P + '&' + V + ',"學校財產資料"),"學校財產資料（系統清冊外）","系統清冊"))))',
+    '=IF(' + D + '="","",IF(OR(REGEXMATCH(' + V + ',"請總務處核對|待確認"),AND(REGEXMATCH(' + P + ',"推定"),' + O + '="螢幕")),"是","否"))',
+    '=IF(' + I + '="","",IFERROR(VALUE(REGEXEXTRACT(' + I + ',"^[0-9]+")),""))',
+    '=IF(' + S + '="",0,COUNTA(SPLIT(' + S + ',CHAR(10))))'
+  ];
+}
+// 機齡、原始單價改成數字（才能由小到大排序）；不加千分位，網頁讀到的才會是純數字
+function numberCells_(sh, r, n) {
+  var J = LIST_HEADERS.indexOf('機齡(年)') + 1, K = LIST_HEADERS.indexOf('原始單價') + 1;
+  var rng = sh.getRange(r, J, n, 2);
+  var vals = rng.getValues().map(function (v) {
+    return v.map(function (x) { var t = String(x).replace(/,/g, '').trim(); return t !== '' && !isNaN(Number(t)) ? Number(t) : t; });
+  });
+  rng.setNumberFormat('0').setValues(vals);
+}
+function applyReviewRow_(sh, r) {
+  var f = sh.getRange(r, REVIEW_COL, 1, 5);
+  f.setNumberFormat('General').setFormulas([reviewFormulas_(r)]);
+  numberCells_(sh, r, 1);
+}
+// 一次性：加欄位標題、補公式、篩選器、確認結果下拉選單、凍結標題列
+function setupReviewTools_() {
+  var props = PropertiesService.getScriptProperties();
+  if (props.getProperty('REVIEW_V') === '2') return '';   // 2：待確認只認「請總務處核對／待確認」
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var ss = ss_();
+    var sh = ss.getSheetByName(SHEET_LIST);
+    var last = Math.max(sh.getLastRow(), 1);
+    var head = sh.getRange(1, REVIEW_COL, 1, REVIEW_HEADERS.length);
+    head.setNumberFormat('@').setValues([REVIEW_HEADERS]).setFontWeight('bold').setFontColor('#ffffff')
+      .setBackground('#1d4ed8').setHorizontalAlignment('center').setVerticalAlignment('middle');
+    sh.getRange(1, REVIEW_COL + REVIEW_HEADERS.length - 1).setBackground('#15803d');
+    [90, 170, 100, 90, 70, 150].forEach(function (w, i) { sh.setColumnWidth(REVIEW_COL + i, w); });
+    if (last >= 2) {
+      var fs = [];
+      for (var r = 2; r <= last; r++) fs.push(reviewFormulas_(r));
+      sh.getRange(2, REVIEW_COL, last - 1, 5).setNumberFormat('General').setFormulas(fs);
+      numberCells_(sh, 2, last - 1);
+    }
+    var maxRow = Math.max(sh.getMaxRows(), 1000);
+    var rule = SpreadsheetApp.newDataValidation().requireValueInList(REVIEW_CHOICES, true).setAllowInvalid(true).build();
+    sh.getRange(2, REVIEW_COL + 5, maxRow - 1, 1).setDataValidation(rule);
+    sh.setFrozenRows(1);
+    if (sh.getFilter()) sh.getFilter().remove();
+    sh.getRange(1, 1, maxRow, REVIEW_COL + REVIEW_HEADERS.length - 1).createFilter();
+
+    var cf = ss.getSheetByName('總務處確認清單');
+    if (cf) {
+      var cl = Math.max(cf.getLastRow(), 2);
+      cf.setFrozenRows(1);
+      cf.getRange(1, 1, 1, cf.getLastColumn()).setFontWeight('bold').setBackground('#e8eefc');
+      cf.getRange(2, 9, Math.max(cf.getMaxRows() - 1, 1), 1).setDataValidation(rule);
+      if (cf.getFilter()) cf.getFilter().remove();
+      cf.getRange(1, 1, cl, cf.getLastColumn()).createFilter();
+    }
+    props.setProperty('REVIEW_V', '2');
+    return 'rows=' + (last - 1);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 function savePhoto_(b64, name) {
   if (!b64) return '';
   var blob = Utilities.newBlob(Utilities.base64Decode(b64), 'image/jpeg', name + '.jpg');
@@ -276,6 +351,7 @@ function addItem_(body, email) {
     ];
     var newRow = writeRow_(sh, row);
     if (photoUrl) setPhotoCell_(sh, newRow, photoUrl);
+    try { applyReviewRow_(sh, newRow); } catch (e) { /* 分類欄失敗不影響加入 */ }
     var obj = {};
     LIST_HEADERS.forEach(function (h, j) { obj[h] = row[j]; });
     return { ok: true, merged: false, item: toClient_(obj) };

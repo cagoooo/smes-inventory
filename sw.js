@@ -1,9 +1,10 @@
 // Service Worker — 石門國小盤點系統 v6
 // 策略：
-//   - 靜態資源 (HTML/CSS/JS/icon/CDN)：cache-first
+//   - 網頁（HTML）：network-first，沒網路才用快取
+//   - 靜態資源 (CSS/JS/icon/CDN，網址帶版本號)：cache-first
 //   - Supabase REST/Storage API：network-first，失敗則讀 cache
 //   - 照片 URL (Supabase Storage CDN)：stale-while-revalidate
-const CACHE_VERSION = 'smes-v7.8.2-2026-12-02a';
+const CACHE_VERSION = 'smes-v7.8.3-2026-12-02b';
 const STATIC_CACHE = `static-${CACHE_VERSION}`;
 const DATA_CACHE = `data-${CACHE_VERSION}`;
 const PHOTO_CACHE = `photo-${CACHE_VERSION}`;
@@ -96,6 +97,14 @@ self.addEventListener('fetch', (e) => {
   // === Edge Function (Gemini proxy) — 永遠不 cache（需即時 API）===
   if (url.pathname.startsWith('/functions/v1/')) {
     return; // 讓瀏覽器直接走網路
+  }
+
+  // === 網頁本身（HTML）— network-first ===
+  // 先向網路拿最新版：舊版網頁會引用舊版程式，舊程式可能用舊規則改資料（12/2 曾把只報廢螢幕的財產誤標待報廢）
+  // 沒網路時才用快取，離線還是打得開
+  if (req.mode === 'navigate') {
+    e.respondWith(networkFirstWithFallback(req, STATIC_CACHE));
+    return;
   }
 
   // === 靜態資源 (自站 + CDN) — cache-first ===
