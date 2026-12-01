@@ -7,6 +7,7 @@
   const LS_BATCH = 'smes_scrap_batch';
   const LS_LOC = 'smes_scrap_location';
   const LS_AUTO = 'smes_scrap_auto_add';
+  const LS_PG_OPEN = 'smes_scrap_progress_open';
   const SHOW_FIRST = 5;
   const ADD_TIMEOUT_MS = 25000;
 
@@ -880,7 +881,22 @@
       $('listItems').innerHTML = '<div class="list-empty">尚未加入任何設備<br><small>拍照後按「加入報廢清單」就會出現在這裡</small></div>';
       return;
     }
-    $('listItems').innerHTML = items.map((i) => `
+    const LF = [
+      ['all', '全部', () => true],
+      ['host', '🖥️ 主機', (i) => partsOf(i.parts).some((x) => x !== '螢幕')],
+      ['mon', '🖵 螢幕', (i) => partsOf(i.parts).includes('螢幕')],
+      ['check', '⚠️ 待確認', (i) => /核對|推定|未確認/.test(`${i.note || ''} ${i.method || ''}`)],
+      ['nophoto', '📷 缺照片', (i) => !i.pending && !String(i.photos || '').trim()],
+    ];
+    const cur = LF.find((f) => f[0] === state.listFilter) || LF[0];
+    $('listFilter').hidden = items.length < 6;
+    $('listFilter').innerHTML = LF.map(([k, label, fn]) => {
+      const n = items.filter(fn).length;
+      return (k === 'all' || n) ? `<button type="button" class="lf-chip ${k === cur[0] ? 'on' : ''}" data-lf="${k}">${label} <b>${n}</b></button>` : '';
+    }).join('');
+    const shown = items.filter(cur[2]);
+    if (!shown.length) { $('listItems').innerHTML = '<div class="list-empty">這個分類目前沒有項目</div>'; return; }
+    $('listItems').innerHTML = shown.map((i) => `
       <div class="li-row ${i.pending ? 'pending' : ''}">
         <div class="li-main">
           <div class="li-pn">${esc(i.propertyNumber)}${i.pending ? '<span class="li-wait">⏳ 待補送</span>' : ''}${i._pendingParts ? `<span class="li-wait">⏳ 補記${esc(i._pendingParts)}</span>` : ''}<span class="li-age">${i.acquiredDate ? esc(i.acquiredDate) : ''}${i.age ? ` · ${esc(i.age)} 年` : ''}</span></div>
@@ -1000,7 +1016,12 @@
     const box = $('progressBox');
     if (!groups.length) { box.innerHTML = ''; box.hidden = true; return; }
     box.hidden = false;
-    box.innerHTML = `<div class="pg-title">📊 各教室點收進度 <small>（清冊中同地點、同型號的台數）</small></div>` + groups.map((g) => {
+    const nFull = groups.filter((g) => g.done === g.recs.length).length;
+    // 組數一多會把清單擠到很下面：預設收起來（記住老師的選擇）
+    let open = null;
+    try { open = localStorage.getItem(LS_PG_OPEN); } catch (e) { /* 忽略 */ }
+    const isOpen = open == null ? groups.length <= 4 : open === '1';
+    box.innerHTML = `<details class="pg-wrap" ${isOpen ? 'open' : ''}><summary class="pg-title">📊 各教室點收進度 <small>（${groups.length} 組，${nFull} 組已全部點到；點一下${isOpen ? '收起' : '展開'}）</small></summary>` + groups.map((g) => {
       const pct = Math.round((g.done / g.recs.length) * 100);
       const full = g.done === g.recs.length;
       return `<details class="pg-row ${full ? 'full' : ''}">
@@ -1012,7 +1033,13 @@
         <div class="pg-missing">${full ? '這組已全部點到 👍'
           : `還沒點到 ${g.missing.length} 台：${g.missing.map((r) => `<code>${esc(r.property_number)}</code>`).join(' ')}`}</div>
       </details>`;
-    }).join('');
+    }).join('') + '</details>';
+    const wrap = box.querySelector('.pg-wrap');
+    wrap.addEventListener('toggle', () => {
+      try { localStorage.setItem(LS_PG_OPEN, wrap.open ? '1' : '0'); } catch (e) { /* 忽略 */ }
+      const sm = wrap.querySelector('.pg-title small');
+      if (sm) sm.textContent = `（${groups.length} 組，${nFull} 組已全部點到；點一下${wrap.open ? '收起' : '展開'}）`;
+    });
   }
 
   async function removeItem(id, skipConfirm) {
@@ -1638,7 +1665,7 @@
   }
 
   // 學校財產資料裡有、系統清冊沒有的電腦（例：MD710 的 000713、000720）
-  const OFFICIAL_URL = 'data/official-computers.json?v=7.8.1';
+  const OFFICIAL_URL = 'data/official-computers.json?v=7.8.2';
   async function loadOfficial() {
     if (state.official) return true;
     try {
@@ -1694,6 +1721,12 @@
       handleFile(f);
     }));
     $('btnLive').addEventListener('click', () => SMES_CAMERA.open(handleFile));
+    // 手機往下整理清單時，右下角一直有「📷 拍照」，不用滑回最上面
+    const fab = $('fabCam');
+    if (fab && 'IntersectionObserver' in window) {
+      new IntersectionObserver((ents) => { fab.hidden = ents[0].isIntersecting; }, { threshold: 0 }).observe($('captureCard'));
+      fab.addEventListener('click', () => $('shotCamera').click());
+    }
     $('btnCloseShot').addEventListener('click', () => { state.shot = null; $('resultCard').style.display = 'none'; renderSearch(); renderRecent(); });
 
     let saveTimer;
@@ -1751,6 +1784,8 @@
       const saved = e.target.closest('[data-shot]');
       if (saved) { openSavedShot(Number(saved.dataset.shot)); return; }
       if (e.target.closest('[data-shot-clear]')) { clearRecent(); return; }
+      const lf = e.target.closest('[data-lf]');
+      if (lf) { state.listFilter = lf.dataset.lf; renderList(); return; }
       if (e.target.closest('[data-shot-todo]')) { state.recentTodo = !state.recentTodo; renderRecent(); return; }
       const del = e.target.closest('[data-del]');
       if (del) { removeItem(del.dataset.del); return; }
