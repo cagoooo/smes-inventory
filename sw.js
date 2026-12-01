@@ -4,7 +4,7 @@
 //   - 靜態資源 (CSS/JS/icon/CDN，網址帶版本號)：cache-first
 //   - Supabase REST/Storage API：network-first，失敗則讀 cache
 //   - 照片 URL (Supabase Storage CDN)：stale-while-revalidate
-const CACHE_VERSION = 'smes-v7.8.3-2026-12-02b';
+const CACHE_VERSION = 'smes-v7.8.4-2026-12-02c';
 const STATIC_CACHE = `static-${CACHE_VERSION}`;
 const DATA_CACHE = `data-${CACHE_VERSION}`;
 const PHOTO_CACHE = `photo-${CACHE_VERSION}`;
@@ -103,7 +103,7 @@ self.addEventListener('fetch', (e) => {
   // 先向網路拿最新版：舊版網頁會引用舊版程式，舊程式可能用舊規則改資料（12/2 曾把只報廢螢幕的財產誤標待報廢）
   // 沒網路時才用快取，離線還是打得開
   if (req.mode === 'navigate') {
-    e.respondWith(networkFirstWithFallback(req, STATIC_CACHE));
+    e.respondWith(navigateNetworkFirst(req));
     return;
   }
 
@@ -138,6 +138,21 @@ async function cacheFirst(req, cacheName) {
     }
     return res;
   } catch (e) {
+    return cached || Response.error();
+  }
+}
+
+// 網頁：一定向伺服器確認有沒有新版（cache: 'no-cache'，沒變只回 304，很快），沒網路才用快取
+async function navigateNetworkFirst(req) {
+  const cache = await caches.open(STATIC_CACHE);
+  try {
+    const res = await fetch(req.url, { cache: 'no-cache', credentials: 'same-origin' });
+    if (isCacheable(req, res)) {
+      try { await cache.put(req.url, res.clone()); } catch (e) { /* ignore */ }
+    }
+    return res;
+  } catch (e) {
+    const cached = (await cache.match(req.url)) || (await cache.match(req.url, { ignoreSearch: true }));
     return cached || Response.error();
   }
 }
