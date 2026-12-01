@@ -26,7 +26,11 @@ var LOG_HEADERS = [
 
 // ================= 入口 =================
 function doGet() {
-  return json_({ ok: true, app: 'smes-scrap', time: now_() });
+  var out = { ok: true, app: 'smes-scrap', time: now_() };
+  // 一次性維護（做過就不再做）：照片欄每個網址都變成可點的連結、照片資料夾開成知道連結就能檢視
+  try { var n = relinkPhotos_(); if (n) out.relinked = n; } catch (e) { out.relinkError = String(e.message || e); }
+  try { var sh = sharePhotoFolder_(); if (sh) out.share = sh; } catch (e) { out.shareError = String(e.message || e); }
+  return json_(out);
 }
 
 function doPost(e) {
@@ -189,6 +193,47 @@ function mergeParts_(a, b) {
   }).join('、');
 }
 
+// 照片資料夾開成「知道連結的人都能檢視」，總務處同仁點照片連結就看得到（裡面的照片會跟著資料夾的設定）
+function sharePhotoFolder_() {
+  var props = PropertiesService.getScriptProperties();
+  if (props.getProperty('PHOTO_SHARE_V') === '1') return '';
+  var f = photoFolder_();
+  f.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  props.setProperty('PHOTO_SHARE_V', '1');
+  return String(f.getSharingAccess()) + '/' + String(f.getSharingPermission());
+}
+
+// 照片欄常有好幾個網址（一行一個），試算表只會把「只有一個網址」的格子自動變成連結 → 每個網址都設成可點的連結
+function photoRich_(text) {
+  var s = String(text == null ? '' : text);
+  var b = SpreadsheetApp.newRichTextValue().setText(s);
+  var re = /https?:\/\/\S+/g, m;
+  while ((m = re.exec(s))) b.setLinkUrl(m.index, m.index + m[0].length, m[0]);
+  return b.build();
+}
+function setPhotoCell_(sh, row, text) {
+  sh.getRange(row, LIST_HEADERS.indexOf('照片') + 1).setRichTextValue(photoRich_(text));
+}
+// 既有的照片欄全部補成連結（只做一次）
+function relinkPhotos_() {
+  var props = PropertiesService.getScriptProperties();
+  if (props.getProperty('PHOTO_LINK_V') === '1') return 0;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var sh = ss_().getSheetByName(SHEET_LIST);
+    var n = sh ? sh.getLastRow() - 1 : 0;
+    if (n > 0) {
+      var rng = sh.getRange(2, LIST_HEADERS.indexOf('照片') + 1, n, 1);
+      rng.setRichTextValues(rng.getValues().map(function (v) { return [photoRich_(v[0])]; }));
+    }
+    props.setProperty('PHOTO_LINK_V', '1');
+    return Math.max(n, 0);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 function savePhoto_(b64, name) {
   if (!b64) return '';
   var blob = Utilities.newBlob(Utilities.base64Decode(b64), 'image/jpeg', name + '.jpg');
@@ -214,9 +259,7 @@ function addItem_(body, email) {
     if (existing) {
       var c = function (h) { return LIST_HEADERS.indexOf(h) + 1; };
       sh.getRange(existing._row, c('點到部件')).setValue(mergeParts_(existing['點到部件'], body.part));
-      if (photoUrl) {
-        sh.getRange(existing._row, c('照片')).setValue([existing['照片'], photoUrl].filter(String).join('\n'));
-      }
+      if (photoUrl) setPhotoCell_(sh, existing._row, [existing['照片'], photoUrl].filter(String).join('\n'));
       if (body.note) {
         sh.getRange(existing._row, c('備註')).setValue([existing['備註'], body.note].filter(String).join('；'));
       }
@@ -231,7 +274,8 @@ function addItem_(body, email) {
       mergeParts_('', body.part), body.method || '', body.score === 0 || body.score ? String(body.score) : '',
       body.aiSummary || '', photoUrl, email, '待報廢', body.note || ''
     ];
-    writeRow_(sh, row);
+    var newRow = writeRow_(sh, row);
+    if (photoUrl) setPhotoCell_(sh, newRow, photoUrl);
     var obj = {};
     LIST_HEADERS.forEach(function (h, j) { obj[h] = row[j]; });
     return { ok: true, merged: false, item: toClient_(obj) };
