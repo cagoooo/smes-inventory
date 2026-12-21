@@ -71,8 +71,8 @@ echo -e "${GREEN}✓${NC} GEMINI_API_KEY 已設定"
 # ============================================================================
 CURRENT_MODEL=$(grep -oE "GEMINI_MODEL:\s*'[^']+'" config.js | sed "s/GEMINI_MODEL:\s*'//;s/'//" || echo "")
 if [ -z "$CURRENT_MODEL" ]; then
-    echo -e "${YELLOW}⚠${NC} 無法從 config.js 抽出 GEMINI_MODEL,預設檢查 gemini-2.5-flash"
-    CURRENT_MODEL="gemini-2.5-flash"
+    echo -e "${YELLOW}⚠${NC} 無法從 config.js 抽出 GEMINI_MODEL,預設檢查 gemini-3.5-flash-lite"
+    CURRENT_MODEL="gemini-3.5-flash-lite"
 fi
 echo -e "${GREEN}✓${NC} 當下設定的模型: ${BOLD}$CURRENT_MODEL${NC}"
 

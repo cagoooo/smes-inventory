@@ -13,7 +13,7 @@ const ALLOWED_ORIGINS = [
   "http://127.0.0.1:8000",
 ];
 
-const GEMINI_MODEL = Deno.env.get("GEMINI_MODEL") || "gemini-2.5-flash";
+const GEMINI_MODEL = Deno.env.get("GEMINI_MODEL") || "gemini-3.5-flash-lite";
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
 
 // ============ Rate Limit ============

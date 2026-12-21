@@ -156,7 +156,7 @@
 
     const meta = {
       source: 'gemini-proxy',
-      model: data.model || 'gemini-2.5-flash',
+      model: data.model || 'gemini-3.5-flash-lite',
       finishReason: data.finish_reason || 'unknown',
       elapsedMs: null,  // proxy 沒回傳,略過
       thoughtsTokens: null
